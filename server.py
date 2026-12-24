@@ -73,6 +73,8 @@ def read_request(conn, buffer):
             raise ParseError("incomplete headers")
 
     head_end = buffer.index(b"\r\n\r\n") + 4
+    if head_end > MAX_HEADER_SIZE:
+        raise ParseError("headers too large")
     request = parse_request(bytes(buffer[:head_end]))
     if request["content_length"] > MAX_BODY_SIZE:
         raise ParseError("body too large")
