@@ -1,8 +1,10 @@
-# Usage: python server.py [host] [port] [www_dir]
+# Usage: python server.py [host] [port] [www_dir] [--tls] [--cert FILE] [--key FILE]
+import argparse
 import mimetypes
 import os
 import queue
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -13,7 +15,11 @@ from http_parser import ForbiddenPath, ParseError, clean_path, parse_request
 
 HOST = "127.0.0.1"
 PORT = 8081
-WWW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "www")
+TLS_PORT = 8443
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WWW_DIR = os.path.join(BASE_DIR, "www")
+CERT_FILE = os.path.join(BASE_DIR, "certs", "server.crt")
+KEY_FILE = os.path.join(BASE_DIR, "certs", "server.key")
 
 POOL_SIZE = 10
 MAX_REQUESTS = 100
@@ -239,7 +245,25 @@ def handle_client(conn, addr):
             return
 
 
-def worker(connections):
+def serve_tls(conn, addr, tls_context):
+    conn.settimeout(IDLE_TIMEOUT)
+    try:
+        tls_conn = tls_context.wrap_socket(conn, server_side=True)
+    except OSError as e:
+        # ssl.SSLError is a subclass of OSError
+        log(f"{addr[0]}:{addr[1]} TLS handshake failed: {e}")
+        return
+    with tls_conn:
+        handle_client(tls_conn, addr)
+        try:
+            # tell the client we are closing, but don't wait long for its reply
+            tls_conn.settimeout(1)
+            tls_conn.unwrap()
+        except OSError:
+            pass
+
+
+def worker(connections, tls_context):
     while True:
         item = connections.get()
         if item is None:
@@ -247,12 +271,15 @@ def worker(connections):
         conn, addr = item
         with conn:
             try:
-                handle_client(conn, addr)
+                if tls_context:
+                    serve_tls(conn, addr, tls_context)
+                else:
+                    handle_client(conn, addr)
             except Exception as e:
                 log(f"{addr[0]}:{addr[1]} connection error: {e!r}")
 
 
-def run(host, port):
+def run(host, port, tls_context=None):
     connections = queue.Queue()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         # on Windows this option lets two servers share a port, so skip it there
@@ -265,10 +292,12 @@ def run(host, port):
 
         threads = []
         for _ in range(POOL_SIZE):
-            thread = threading.Thread(target=worker, args=(connections,), daemon=True)
+            args = (connections, tls_context)
+            thread = threading.Thread(target=worker, args=args, daemon=True)
             thread.start()
             threads.append(thread)
-        log(f"Origin server running on http://{host}:{port} with {POOL_SIZE} workers")
+        scheme = "https" if tls_context else "http"
+        log(f"Origin server running on {scheme}://{host}:{port} with {POOL_SIZE} workers")
 
         try:
             while True:
@@ -288,11 +317,28 @@ def run(host, port):
     log("Server stopped")
 
 
+def load_tls(cert_file, key_file):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(cert_file, key_file)
+    except OSError as e:
+        sys.exit(f"Cannot load certificate or key: {e}\nRun: python gen_cert.py")
+    return context
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        HOST = sys.argv[1]
-    if len(sys.argv) > 2:
-        PORT = int(sys.argv[2])
-    if len(sys.argv) > 3:
-        WWW_DIR = sys.argv[3]
-    run(HOST, PORT)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("host", nargs="?", default=HOST)
+    parser.add_argument("port", nargs="?", type=int)
+    parser.add_argument("www_dir", nargs="?", default=WWW_DIR)
+    parser.add_argument("--tls", action="store_true")
+    parser.add_argument("--cert", default=CERT_FILE)
+    parser.add_argument("--key", default=KEY_FILE)
+    # intermixed lets --tls appear anywhere on the command line
+    args = parser.parse_intermixed_args()
+
+    WWW_DIR = args.www_dir
+    port = args.port
+    if port is None:
+        port = TLS_PORT if args.tls else PORT
+    run(args.host, port, load_tls(args.cert, args.key) if args.tls else None)

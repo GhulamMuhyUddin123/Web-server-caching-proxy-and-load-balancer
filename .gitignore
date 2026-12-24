@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 *.log
 .env
+certs/
+*.key
+*.crt
+*.pem
