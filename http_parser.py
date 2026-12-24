@@ -2,6 +2,10 @@ class ParseError(Exception):
     pass
 
 
+class ForbiddenPath(Exception):
+    pass
+
+
 def percent_decode(text):
     raw = text.encode("latin-1")
     out = bytearray()
@@ -34,7 +38,7 @@ def clean_path(target):
 
     # backslash and colon have special meaning in Windows paths
     if "\\" in path or ":" in path or "\0" in path:
-        raise ParseError("illegal character in path")
+        raise ForbiddenPath("illegal character in path")
 
     parts = []
     for part in path.split("/"):
@@ -42,8 +46,10 @@ def clean_path(target):
             continue
         if part == "..":
             if not parts:
-                raise ParseError("path goes outside the root")
+                raise ForbiddenPath("path goes outside the root")
             parts.pop()
+        elif part.startswith("."):
+            raise ForbiddenPath("hidden file")
         else:
             parts.append(part)
     return "/" + "/".join(parts)
@@ -73,8 +79,8 @@ def get_content_length(headers):
 
 
 def parse_request(raw):
-    """Parse raw request bytes into a dict. Raises ParseError if malformed."""
-    head, separator, rest = raw.partition(b"\r\n\r\n")
+    """Parse the request line and headers. The server reads the body itself."""
+    head, separator, _ = raw.partition(b"\r\n\r\n")
     if not separator:
         raise ParseError("incomplete headers")
 
@@ -85,7 +91,7 @@ def parse_request(raw):
         raise ParseError("bad request line")
     method, target, version = request_line
 
-    if not (method.isascii() and method.isalpha() and method.isupper()):
+    if not (method.isascii() and method.replace("-", "").isalnum()):
         raise ParseError("bad method")
     if version not in ("HTTP/1.0", "HTTP/1.1"):
         raise ParseError("unsupported version")
@@ -96,12 +102,11 @@ def parse_request(raw):
     if "transfer-encoding" in headers:
         raise ParseError("transfer-encoding is not supported")
 
-    # body can still be incomplete here, the server reads the remaining part
-    length = get_content_length(headers)
     return {
         "method": method,
-        "path": clean_path(target),
+        "target": target,
         "version": version,
         "headers": headers,
-        "body": rest[:length],
+        "content_length": get_content_length(headers),
+        "body": b"",
     }

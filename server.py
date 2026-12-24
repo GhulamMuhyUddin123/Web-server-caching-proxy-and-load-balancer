@@ -1,145 +1,222 @@
-# Usage: python server.py [port] [host]
+# Usage: python server.py [host] [port] [www_dir]
 import mimetypes
 import os
+import queue
 import socket
 import sys
+import threading
 import time
 
-from http_parser import ParseError, get_content_length, parse_request
+from http_parser import ForbiddenPath, ParseError, clean_path, parse_request
 
 HOST = "127.0.0.1"
 PORT = 8081
 WWW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "www")
 
+POOL_SIZE = 10
+MAX_REQUESTS = 100
+IDLE_TIMEOUT = 10
+
 BUFFER_SIZE = 4096
+SEND_SIZE = 64 * 1024
 MAX_HEADER_SIZE = 16 * 1024
 MAX_BODY_SIZE = 10 * 1024 * 1024
-CLIENT_TIMEOUT = 5
+
+REDIRECTS = {"/old": "/"}
 
 REASONS = {
     200: "OK",
+    301: "Moved Permanently",
     400: "Bad Request",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
     500: "Internal Server Error",
 }
 
+# the Windows registry can override these with wrong types
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("application/json", ".json")
 
-def read_request(conn):
-    data = b""
-    while b"\r\n\r\n" not in data:
-        if len(data) > MAX_HEADER_SIZE:
+stopping = threading.Event()
+
+
+def log(message):
+    print(message + "\n", end="", flush=True)
+
+
+def receive(conn, buffer):
+    """Add more data to buffer. Returns False on close, timeout or shutdown."""
+    deadline = time.monotonic() + IDLE_TIMEOUT
+    # short timeout so idle connections notice a shutdown quickly
+    conn.settimeout(min(1, IDLE_TIMEOUT))
+    while True:
+        try:
+            chunk = conn.recv(BUFFER_SIZE)
+            buffer += chunk
+            return bool(chunk)
+        except socket.timeout:
+            if time.monotonic() >= deadline:
+                return False
+            if stopping.is_set() and not buffer:
+                return False
+
+
+def read_request(conn, buffer):
+    while b"\r\n\r\n" not in buffer:
+        if len(buffer) > MAX_HEADER_SIZE:
             raise ParseError("headers too large")
-        chunk = conn.recv(BUFFER_SIZE)
-        if not chunk:
-            break
-        data += chunk
+        if not receive(conn, buffer):
+            if not buffer:
+                return None
+            raise ParseError("incomplete headers")
 
-    # client connected but sent nothing
-    if not data:
-        return None
-
-    request = parse_request(data)
-    length = get_content_length(request["headers"])
-    if length > MAX_BODY_SIZE:
+    head_end = buffer.index(b"\r\n\r\n") + 4
+    request = parse_request(bytes(buffer[:head_end]))
+    if request["content_length"] > MAX_BODY_SIZE:
         raise ParseError("body too large")
 
-    # recv may return only part of the body, so keep reading
-    body = bytearray(request["body"])
-    while len(body) < length:
-        chunk = conn.recv(min(BUFFER_SIZE, length - len(body)))
-        if not chunk:
+    total = head_end + request["content_length"]
+    while len(buffer) < total:
+        if not receive(conn, buffer):
             raise ParseError("incomplete body")
-        body += chunk
-    request["body"] = bytes(body)
+    request["body"] = bytes(buffer[head_end:total])
+
+    # anything left in the buffer belongs to the next request
+    del buffer[:total]
     return request
 
 
-def build_response(status, body, content_type, send_body=True, extra=None):
+def make_response(status, body=None, content_type="text/html; charset=utf-8", extra=None):
+    if body is None:
+        body = f"<h1>{status} {REASONS[status]}</h1>\n".encode()
+    return {"status": status, "body": body, "type": content_type, "extra": extra or {}}
+
+
+def send_response(conn, response, keep_alive, send_body=True):
+    status = response["status"]
     headers = {
         "Date": time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime()),
-        "Content-Type": content_type,
-        "Content-Length": len(body),
-        "Connection": "close",
+        "Content-Type": response["type"],
+        "Content-Length": len(response["body"]),
+        "Connection": "keep-alive" if keep_alive else "close",
     }
-    if extra:
-        headers.update(extra)
+    headers.update(response["extra"])
 
     lines = [f"HTTP/1.1 {status} {REASONS[status]}"]
     for name, value in headers.items():
         lines.append(f"{name}: {value}")
-    head = "\r\n".join(lines) + "\r\n\r\n"
-
+    data = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
     if send_body:
-        return head.encode("latin-1") + body
-    return head.encode("latin-1")
+        data += response["body"]
+
+    # send in pieces so the timeout applies to each piece, not the whole file
+    conn.settimeout(IDLE_TIMEOUT)
+    for i in range(0, len(data), SEND_SIZE):
+        conn.sendall(data[i:i + SEND_SIZE])
 
 
-def error_response(status, send_body=True, extra=None):
-    body = f"<h1>{status} {REASONS[status]}</h1>\n".encode()
-    return build_response(status, body, "text/html; charset=utf-8", send_body, extra)
-
-
-def find_file(path):
-    full_path = os.path.abspath(os.path.join(WWW_DIR, path.lstrip("/")))
+def serve_file(path):
+    root = os.path.realpath(WWW_DIR)
+    full_path = os.path.realpath(os.path.join(root, path.lstrip("/")))
     if os.path.isdir(full_path):
         full_path = os.path.join(full_path, "index.html")
 
-    # second check in case the OS resolves the path differently
-    if not full_path.startswith(WWW_DIR + os.sep):
-        return None
+    # realpath follows symlinks, so check again that we are inside www
+    if not full_path.startswith(root + os.sep):
+        return make_response(403)
     if not os.path.isfile(full_path):
-        return None
-    return full_path
+        return make_response(404)
 
-
-def serve_file(request):
-    send_body = request["method"] != "HEAD"
-    file_path = find_file(request["path"])
-    if file_path is None:
-        return error_response(404, send_body)
-
-    with open(file_path, "rb") as f:
+    with open(full_path, "rb") as f:
         body = f.read()
 
-    content_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    content_type, encoding = mimetypes.guess_type(os.path.basename(full_path))
+    if content_type is None or encoding:
+        content_type = "application/octet-stream"
     if content_type.startswith("text/"):
         content_type += "; charset=utf-8"
-    return build_response(200, body, content_type, send_body)
+    return make_response(200, body, content_type)
 
 
 def handle_request(request):
     method = request["method"]
-    if method in ("GET", "HEAD"):
-        return serve_file(request)
+    if method not in ("GET", "HEAD", "POST"):
+        return make_response(405, extra={"Allow": "GET, HEAD, POST"})
+
+    try:
+        path = clean_path(request["target"])
+    except ForbiddenPath:
+        return make_response(403)
+    except ParseError:
+        return make_response(400)
+
+    if path in REDIRECTS:
+        return make_response(301, extra={"Location": REDIRECTS[path]})
     if method == "POST":
-        text = f"POST received: {len(request['body'])} bytes at {request['path']}\n"
-        return build_response(200, text.encode(), "text/plain; charset=utf-8")
-    return error_response(405, extra={"Allow": "GET, HEAD, POST"})
+        text = f"POST received: {len(request['body'])} bytes at {path}\n"
+        return make_response(200, text.encode(), "text/plain; charset=utf-8")
+    if path == "/health":
+        return make_response(200, b"OK", "text/plain")
+    return serve_file(path)
+
+
+def wants_keep_alive(request):
+    tokens = request["headers"].get("connection", "").lower().split(",")
+    tokens = [token.strip() for token in tokens]
+    if "close" in tokens:
+        return False
+    return request["version"] == "HTTP/1.1" or "keep-alive" in tokens
 
 
 def handle_client(conn, addr):
-    conn.settimeout(CLIENT_TIMEOUT)
-    try:
-        request = read_request(conn)
+    buffer = bytearray()
+    client = f"{addr[0]}:{addr[1]}"
+
+    for count in range(1, MAX_REQUESTS + 1):
+        try:
+            request = read_request(conn, buffer)
+        except ParseError as e:
+            # we can't tell where the next request starts, so close
+            log(f"{client} bad request ({e}) 400")
+            send_response(conn, make_response(400), keep_alive=False)
+            return
         if request is None:
             return
-        label = request["method"] + " " + request["path"]
+
         try:
             response = handle_request(request)
-        except OSError as e:
-            print(f"file error: {e}")
-            response = error_response(500, request["method"] != "HEAD")
-    except ParseError as e:
-        label = f"bad request ({e})"
-        response = error_response(400)
+        except Exception as e:
+            log(f"{client} server error: {e!r}")
+            response = make_response(500)
 
-    conn.sendall(response)
-    status = response.split(b" ", 2)[1].decode()
-    print(f"{addr[0]}:{addr[1]} {ascii(label)} {status}")
+        keep_alive = (
+            wants_keep_alive(request)
+            and count < MAX_REQUESTS
+            and not stopping.is_set()
+        )
+        send_response(conn, response, keep_alive, request["method"] != "HEAD")
+        log(f"{client} {request['method']} {ascii(request['target'])} {response['status']}")
+        if not keep_alive:
+            return
+
+
+def worker(connections):
+    while True:
+        item = connections.get()
+        if item is None:
+            return
+        conn, addr = item
+        with conn:
+            try:
+                handle_client(conn, addr)
+            except Exception as e:
+                log(f"{addr[0]}:{addr[1]} connection error: {e!r}")
 
 
 def run(host, port):
+    connections = queue.Queue()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         # on Windows this option lets two servers share a port, so skip it there
         if os.name != "nt":
@@ -148,24 +225,37 @@ def run(host, port):
         server.listen(50)
         # wake up every second so Ctrl+C works on Windows
         server.settimeout(1)
-        print(f"Origin server running on http://{host}:{port}")
 
-        while True:
-            try:
-                conn, addr = server.accept()
-            except socket.timeout:
-                continue
-            with conn:
+        threads = []
+        for _ in range(POOL_SIZE):
+            thread = threading.Thread(target=worker, args=(connections,), daemon=True)
+            thread.start()
+            threads.append(thread)
+        log(f"Origin server running on http://{host}:{port} with {POOL_SIZE} workers")
+
+        try:
+            while True:
                 try:
-                    handle_client(conn, addr)
-                except OSError as e:
-                    print(f"{addr[0]}:{addr[1]} connection error: {e}")
+                    connections.put(server.accept())
+                except socket.timeout:
+                    continue
+        except KeyboardInterrupt:
+            log("Stopping...")
+
+    # let workers finish what they have, then exit
+    stopping.set()
+    for _ in threads:
+        connections.put(None)
+    for thread in threads:
+        thread.join()
+    log("Server stopped")
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
-    host = sys.argv[2] if len(sys.argv) > 2 else HOST
-    try:
-        run(host, port)
-    except KeyboardInterrupt:
-        print("Server stopped")
+    if len(sys.argv) > 1:
+        HOST = sys.argv[1]
+    if len(sys.argv) > 2:
+        PORT = int(sys.argv[2])
+    if len(sys.argv) > 3:
+        WWW_DIR = sys.argv[3]
+    run(HOST, PORT)
