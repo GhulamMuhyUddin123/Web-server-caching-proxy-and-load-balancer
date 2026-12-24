@@ -6,6 +6,8 @@ import socket
 import sys
 import threading
 import time
+from datetime import timezone
+from email.utils import formatdate, parsedate_to_datetime
 
 from http_parser import ForbiddenPath, ParseError, clean_path, parse_request
 
@@ -16,6 +18,7 @@ WWW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "www")
 POOL_SIZE = 10
 MAX_REQUESTS = 100
 IDLE_TIMEOUT = 10
+CACHE_MAX_AGE = 60
 
 BUFFER_SIZE = 4096
 SEND_SIZE = 64 * 1024
@@ -23,10 +26,12 @@ MAX_HEADER_SIZE = 16 * 1024
 MAX_BODY_SIZE = 10 * 1024 * 1024
 
 REDIRECTS = {"/old": "/"}
+NO_STORE = {"Cache-Control": "no-store"}
 
 REASONS = {
     200: "OK",
     301: "Moved Permanently",
+    304: "Not Modified",
     400: "Bad Request",
     403: "Forbidden",
     404: "Not Found",
@@ -90,20 +95,32 @@ def read_request(conn, buffer):
     return request
 
 
-def make_response(status, body=None, content_type="text/html; charset=utf-8", extra=None):
+def make_response(status, body=None, content_type="text/html; charset=utf-8",
+                  extra=None, mtime=None):
     if body is None:
         body = f"<h1>{status} {REASONS[status]}</h1>\n".encode()
-    return {"status": status, "body": body, "type": content_type, "extra": extra or {}}
+    return {
+        "status": status,
+        "body": body,
+        "type": content_type,
+        "extra": extra or {},
+        "mtime": mtime,
+    }
 
 
 def send_response(conn, response, keep_alive, send_body=True):
     status = response["status"]
-    headers = {
-        "Date": time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime()),
-        "Content-Type": response["type"],
-        "Content-Length": len(response["body"]),
-        "Connection": "keep-alive" if keep_alive else "close",
-    }
+    now = int(time.time())
+    headers = {"Date": formatdate(now, usegmt=True)}
+    if status != 304:
+        headers["Content-Type"] = response["type"]
+        headers["Content-Length"] = len(response["body"])
+    # only static files have an mtime
+    if response["mtime"] is not None:
+        headers["Last-Modified"] = formatdate(response["mtime"], usegmt=True)
+        headers["Cache-Control"] = f"public, max-age={CACHE_MAX_AGE}"
+        headers["Expires"] = formatdate(now + CACHE_MAX_AGE, usegmt=True)
+    headers["Connection"] = "keep-alive" if keep_alive else "close"
     headers.update(response["extra"])
 
     lines = [f"HTTP/1.1 {status} {REASONS[status]}"]
@@ -119,7 +136,20 @@ def send_response(conn, response, keep_alive, send_body=True):
         conn.sendall(data[i:i + SEND_SIZE])
 
 
-def serve_file(path):
+def not_modified(request, mtime):
+    value = request["headers"].get("if-modified-since")
+    if value is None:
+        return False
+    try:
+        since = parsedate_to_datetime(value)
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        return mtime <= int(since.timestamp())
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+
+
+def serve_file(request, path):
     root = os.path.realpath(WWW_DIR)
     full_path = os.path.realpath(os.path.join(root, path.lstrip("/")))
     if os.path.isdir(full_path):
@@ -131,6 +161,11 @@ def serve_file(path):
     if not os.path.isfile(full_path):
         return make_response(404)
 
+    # HTTP dates have no fractions of a second
+    mtime = int(os.path.getmtime(full_path))
+    if not_modified(request, mtime):
+        return make_response(304, b"", mtime=mtime)
+
     with open(full_path, "rb") as f:
         body = f.read()
 
@@ -139,7 +174,7 @@ def serve_file(path):
         content_type = "application/octet-stream"
     if content_type.startswith("text/"):
         content_type += "; charset=utf-8"
-    return make_response(200, body, content_type)
+    return make_response(200, body, content_type, mtime=mtime)
 
 
 def handle_request(request):
@@ -158,10 +193,10 @@ def handle_request(request):
         return make_response(301, extra={"Location": REDIRECTS[path]})
     if method == "POST":
         text = f"POST received: {len(request['body'])} bytes at {path}\n"
-        return make_response(200, text.encode(), "text/plain; charset=utf-8")
+        return make_response(200, text.encode(), "text/plain; charset=utf-8", NO_STORE)
     if path == "/health":
-        return make_response(200, b"OK", "text/plain")
-    return serve_file(path)
+        return make_response(200, b"OK", "text/plain", NO_STORE)
+    return serve_file(request, path)
 
 
 def wants_keep_alive(request):
